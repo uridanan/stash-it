@@ -5,7 +5,20 @@ import { sanitizeArticleHtml } from "@/lib/sanitize";
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 10;
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB
-const USER_AGENT = "Mozilla/5.0 (compatible; StashBot/1.0)";
+/**
+ * A real browser identity. WAFs (Akamai in front of Israel Hayom, among
+ * others) reject obvious bot agents — the previous "StashBot" token was
+ * enough for a 403 — but serve the article to this one.
+ */
+const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/**
+ * Used only after the browser fetch is blocked. Times of Israel puts a
+ * Cloudflare managed challenge in front of clients that don't run JavaScript,
+ * including a browser user-agent sent by Node, and still returns the article
+ * to the preview crawlers its robots.txt allows.
+ */
+const PREVIEW_USER_AGENT = "Twitterbot/1.0";
 const WORDS_PER_MINUTE = 225;
 const EXCERPT_LENGTH = 200;
 
@@ -116,10 +129,22 @@ interface FollowedResponse {
   finalUrl: URL;
 }
 
+/**
+ * A WAF rejection rather than a missing page. 403 is what both Akamai
+ * ("Access Denied") and Cloudflare (`cf-mitigated: challenge`) return to a
+ * client they refuse. A challenge header covers the same wall on any status.
+ */
+function isBotWall(res: Response): boolean {
+  if (res.status === 403) return true;
+  const mitigated = res.headers.get("cf-mitigated") ?? "";
+  return /challenge/i.test(mitigated);
+}
+
 /** Follow redirects manually, carrying cookies set along the chain. */
 async function followRedirects(
   startUrl: URL,
   jar: RedirectCookieJar,
+  userAgent: string,
   post?: { body: string },
 ): Promise<FollowedResponse> {
   let current = startUrl;
@@ -132,7 +157,7 @@ async function followRedirects(
       res = await fetch(current.toString(), {
         method: init ? "POST" : "GET",
         headers: {
-          "user-agent": USER_AGENT,
+          "user-agent": userAgent,
           accept:
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
           ...(init ? { "content-type": "application/x-www-form-urlencoded" } : {}),
@@ -191,6 +216,7 @@ async function submitYahooConsentForm(
   consentHtml: string,
   consentUrl: URL,
   jar: RedirectCookieJar,
+  userAgent: string,
 ): Promise<FollowedResponse | null> {
   if (consentUrl.hostname !== "consent.yahoo.com") return null;
 
@@ -202,7 +228,9 @@ async function submitYahooConsentForm(
   if (!hiddenFields.some(([name]) => name === "csrfToken")) return null;
 
   const body = new URLSearchParams([...hiddenFields, ["agree", "agree"]]);
-  const followed = await followRedirects(consentUrl, jar, { body: body.toString() });
+  const followed = await followRedirects(consentUrl, jar, userAgent, {
+    body: body.toString(),
+  });
   // Still stuck on the consent host: give up and let extraction fail normally.
   if (followed.finalUrl.hostname === "consent.yahoo.com") {
     await followed.res.body?.cancel().catch(() => {});
@@ -211,22 +239,53 @@ async function submitYahooConsentForm(
   return followed;
 }
 
-async function fetchHtml(url: URL): Promise<{ html: string; finalUrl: string }> {
+type FetchedDocument = { html: string; finalUrl: string };
+
+/**
+ * One attempt. Returns null when the host rejected the client as a bot, so
+ * the caller can try the other identity. Any other HTTP error is thrown.
+ */
+async function fetchDocument(
+  url: URL,
+  userAgent: string,
+): Promise<FetchedDocument | null> {
   const jar = new RedirectCookieJar();
-  let { res, finalUrl } = await followRedirects(url, jar);
+  let { res, finalUrl } = await followRedirects(url, jar, userAgent);
+  if (isBotWall(res)) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+
   let contentType = assertHtmlResponse(res, url);
   let html = await readBodyCapped(res, contentType);
 
   if (finalUrl.hostname === "consent.yahoo.com") {
-    const afterConsent = await submitYahooConsentForm(html, finalUrl, jar);
+    const afterConsent = await submitYahooConsentForm(html, finalUrl, jar, userAgent);
     if (afterConsent) {
       ({ res, finalUrl } = afterConsent);
+      if (isBotWall(res)) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
       contentType = assertHtmlResponse(res, url);
       html = await readBodyCapped(res, contentType);
     }
   }
 
   return { html, finalUrl: finalUrl.toString() };
+}
+
+async function fetchHtml(url: URL): Promise<FetchedDocument> {
+  const asBrowser = await fetchDocument(url, BROWSER_USER_AGENT);
+  if (asBrowser) return asBrowser;
+
+  // Browser identity was refused. Preview crawlers are allowlisted by some
+  // of the same hosts (Times of Israel). A fresh jar: the challenge cookies
+  // from the rejected attempt are not what the allowlisted agent needs.
+  const asPreview = await fetchDocument(url, PREVIEW_USER_AGENT);
+  if (asPreview) return asPreview;
+
+  throw new ExtractionError("http-error", `HTTP 403 for ${url}`);
 }
 
 async function readBodyCapped(res: Response, contentType: string): Promise<string> {
@@ -302,6 +361,26 @@ function resolveUrl(candidate: string | null, base: string): string | null {
 
 function collapseWhitespace(text: string): string {
   return text.replace(/\s+/g, " ").trim();
+}
+
+/**
+ * Some publishers (Israel Hayom) deliver the article inside
+ * `<main style="visibility:hidden">` and only reveal it once their scripts
+ * run. Readability treats `visibility:hidden` as a hidden node and deletes
+ * it, so the parse is left with a date line from the header. A cloak on the
+ * main/article element is the page waiting for JavaScript, not a widget the
+ * reader should skip.
+ */
+function revealCloakedContent(doc: Document): void {
+  for (const node of doc.querySelectorAll<HTMLElement>("[style]")) {
+    if (node.style?.visibility !== "hidden") continue;
+    if ((node.textContent ?? "").trim().length < 200) continue;
+    const tag = node.tagName;
+    if (tag !== "MAIN" && tag !== "ARTICLE" && node.getAttribute("role") !== "main") {
+      continue;
+    }
+    node.style.visibility = "visible";
+  }
 }
 
 /** Parses a date string, returning null for anything unusable. */
@@ -437,6 +516,7 @@ export async function extractArticle(url: string): Promise<ExtractedArticle> {
 
   try {
     const doc = dom.window.document;
+    revealCloakedContent(doc);
 
     // Read metadata before Readability, which mutates the document.
     const ogImage = resolveUrl(

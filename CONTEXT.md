@@ -19,7 +19,7 @@ maintenance: >
   Update when a decision is made that future work could reasonably get wrong,
   or when a bug is found whose cause was non-obvious. Do not log routine
   changes — git history already has those.
-updated: 2026-10-12
+updated: 2026-11-26
 head_commit: 26f81b8
 ---
 
@@ -317,6 +317,19 @@ Each of these cost real debugging time. They are all now covered by tests.
   loses the Shopping and Visual content tags.
 - **Reading DOM signals must happen before Readability runs.** It mutates the
   document. See the ordering in `extract.ts`'s `extractArticle`.
+- **Article fetches cannot use one user-agent.** Akamai (Israel Hayom) 403s
+  anything that looks like a bot, including the old `StashBot` token and
+  Googlebot, and returns the article to a normal Chrome user-agent. Cloudflare
+  in front of Times of Israel does the opposite to a client that doesn't run
+  JavaScript: a Chrome user-agent gets a managed challenge (`cf-mitigated:
+  challenge`), while the preview crawlers named in its robots.txt (Twitterbot)
+  get the article. `fetchHtml` tries the browser identity first and retries
+  once as Twitterbot only when that attempt is a bot wall. A real 4xx/5xx is
+  not retried.
+- **Israel Hayom hides the article until JavaScript runs.** The body is in
+  the HTML, inside `<main style="visibility:hidden">`. Readability deletes
+  hidden nodes, so a successful fetch still saved only the header date.
+  `revealCloakedContent` clears that cloak on `main`/`article` before parsing.
 - **Emoji-presentation codepoints look wrong in this UI.** `↩` (U+21A9),
   `⏮`/`⏭`/`⏸` (U+23EE/23ED/23F8) render as coloured emoji in most browsers and
   came out cobalt blue in a violet player. Transport icons are inline SVG; the
