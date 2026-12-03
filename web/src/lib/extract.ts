@@ -1,5 +1,6 @@
 import { JSDOM, VirtualConsole } from "jsdom";
 import { Readability } from "@mozilla/readability";
+import { articleFromClientSource, clientSources } from "@/lib/client-source";
 import { sanitizeArticleHtml } from "@/lib/sanitize";
 
 const FETCH_TIMEOUT_MS = 15_000;
@@ -383,6 +384,86 @@ function revealCloakedContent(doc: Document): void {
   }
 }
 
+/**
+ * Yahoo Finance (and the same pattern elsewhere) puts the rest of a long
+ * article in a "Story Continues" block with `display: none` and reveals it
+ * on click. Readability deletes that node, so a 13-minute piece was saved
+ * as the introduction. Only a collapsed block whose class or test id says
+ * it is the article continuation is opened — a hidden menu stays hidden.
+ */
+const COLLAPSED_ARTICLE =
+  /read-?more|story-?continues|continue-reading|show-?more-content/i;
+
+function revealCollapsedArticle(doc: Document): void {
+  for (const node of doc.querySelectorAll<HTMLElement>("[style], [hidden]")) {
+    const collapsed =
+      node.style?.display === "none" || node.hasAttribute("hidden");
+    if (!collapsed) continue;
+    const hint = `${node.getAttribute("class") ?? ""} ${node.id} ${node.getAttribute("data-testid") ?? ""}`;
+    if (!COLLAPSED_ARTICLE.test(hint)) continue;
+    if ((node.textContent ?? "").trim().length < 200) continue;
+    node.style.display = "block";
+    node.removeAttribute("hidden");
+  }
+}
+
+function visibleWordCount(doc: Document): number {
+  const body = doc.body;
+  if (!body) return 0;
+  const clone = body.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll("script, style, noscript").forEach((node) => node.remove());
+  const text = collapseWhitespace(clone.textContent ?? "");
+  return text ? text.split(/\s+/).length : 0;
+}
+
+/** Same-origin JSX/Babel source for one script tag. HTML responses are a redirect, not source. */
+async function fetchSameOriginSource(url: URL): Promise<string | null> {
+  try {
+    const { res, finalUrl } = await followRedirects(
+      url,
+      new RedirectCookieJar(),
+      BROWSER_USER_AGENT,
+    );
+    if (finalUrl.origin !== url.origin || !res.ok) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const contentType = res.headers.get("content-type") ?? "";
+    if (/text\/html|application\/xhtml\+xml/i.test(contentType)) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const declared = Number(res.headers.get("content-length") ?? "0");
+    if (declared > 400_000) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    const body = await readBodyCapped(res, contentType);
+    if (body.length > 400_000) return null;
+    const head = body.slice(0, 300).trim().toLowerCase();
+    if (head.startsWith("<!doctype") || head.startsWith("<html")) return null;
+    return body;
+  } catch {
+    return null;
+  }
+}
+
+async function recoverClientRendered(
+  sources: ReturnType<typeof clientSources>,
+): Promise<{ html: string; text: string } | null> {
+  if (sources.length === 0) return null;
+  const texts: string[] = [];
+  for (const source of sources) {
+    if (source.kind === "inline") {
+      texts.push(source.text);
+      continue;
+    }
+    const text = await fetchSameOriginSource(source.url);
+    if (text) texts.push(text);
+  }
+  return articleFromClientSource(texts);
+}
+
 /** Parses a date string, returning null for anything unusable. */
 function parseDate(value: string | null | undefined): Date | null {
   if (!value) return null;
@@ -517,6 +598,7 @@ export async function extractArticle(url: string): Promise<ExtractedArticle> {
   try {
     const doc = dom.window.document;
     revealCloakedContent(doc);
+    revealCollapsedArticle(doc);
 
     // Read metadata before Readability, which mutates the document.
     const ogImage = resolveUrl(
@@ -538,29 +620,40 @@ export async function extractArticle(url: string): Promise<ExtractedArticle> {
       hasEmbeddedMedia: hasEmbeddedMedia(doc),
     };
 
+    // Captured before Readability, which deletes script tags as it rewrites
+    // the document. Used only when the body itself has no article.
+    const pageWords = visibleWordCount(doc);
+    const sources = clientSources(doc, finalUrl);
+
     let parsed: ReturnType<Readability["parse"]>;
     try {
       parsed = new Readability(doc).parse();
     } catch {
       throw new ExtractionError("parse-failed", "Readability failed to parse");
     }
-    if (!parsed || !parsed.content) {
+
+    // A page whose body is an empty root and whose copy ships as JSX source
+    // (remac.tech) has nothing for Readability to read. The source is text,
+    // so it can be mined without running the page's scripts.
+    const recovered =
+      parsed?.content || pageWords >= 40
+        ? null
+        : await recoverClientRendered(sources);
+
+    const rawContent = parsed?.content ?? recovered?.html ?? "";
+    const content = sanitizeArticleHtml(rawContent);
+    if (!content.trim()) {
       throw new ExtractionError("no-content", "No readable content found");
     }
 
-    const content = sanitizeArticleHtml(parsed.content);
-    if (!content.trim()) {
-      throw new ExtractionError("no-content", "Content empty after sanitizing");
-    }
-
-    const text = collapseWhitespace(parsed.textContent ?? "");
+    const text = collapseWhitespace(parsed?.textContent ?? recovered?.text ?? "");
     const wordCount = text ? text.split(/\s+/).length : 0;
     if (wordCount === 0) {
       throw new ExtractionError("no-content", "No text content found");
     }
     const readingMinutes = Math.max(1, Math.ceil(wordCount / WORDS_PER_MINUTE));
 
-    const readabilityExcerpt = collapseWhitespace(parsed.excerpt ?? "");
+    const readabilityExcerpt = collapseWhitespace(parsed?.excerpt ?? "");
     const excerpt =
       readabilityExcerpt ||
       (text.length > EXCERPT_LENGTH
@@ -573,18 +666,18 @@ export async function extractArticle(url: string): Promise<ExtractedArticle> {
 
     return {
       title:
-        collapseWhitespace(parsed.title ?? "") ||
+        collapseWhitespace(parsed?.title ?? "") ||
         docTitle ||
         parsedUrl.hostname,
-      siteName: collapseWhitespace(parsed.siteName ?? "") || ogSiteName,
-      author: collapseWhitespace(parsed.byline ?? "") || null,
+      siteName: collapseWhitespace(parsed?.siteName ?? "") || ogSiteName,
+      author: collapseWhitespace(parsed?.byline ?? "") || null,
       excerpt,
       content,
       wordCount,
       readingMinutes,
       leadImageUrl,
-      publishedAt: parseDate(parsed.publishedTime) ?? metaPublishedAt,
-      lang: collapseWhitespace(parsed.lang ?? "") || htmlLang,
+      publishedAt: parseDate(parsed?.publishedTime) ?? metaPublishedAt,
+      lang: collapseWhitespace(parsed?.lang ?? "") || htmlLang,
       signals,
     };
   } finally {

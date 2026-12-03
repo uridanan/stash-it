@@ -95,6 +95,71 @@ ${"<p>Most people use an AI tool like a chat box, paste a huge file, and hope fo
     expect(article.wordCount).toBeGreaterThan(40);
   });
 
+  it("includes the article text Yahoo hides behind Story Continues", async () => {
+    const hidden =
+      "<p>The hidden continuation quotes the line about swimming naked when the tide goes out and then continues with enough further sentences that the collapsed block is the rest of the piece rather than a label.</p>".repeat(
+        3,
+      );
+    const menu = `<div class="menu" style="display: none"><p>${"Navigation item that should stay hidden from the saved article. ".repeat(8)}</p></div>`;
+    const html = `<!doctype html><html><head><title>Buffett quotes</title></head><body>
+${menu}
+<div class="body"><p>${"The visible introduction explains who is being quoted and why the list was compiled for readers. ".repeat(6)}</p>
+<div class="read-more-wrapper" style="display: none" data-testid="read-more">${hidden}</div>
+</div></body></html>`;
+    installFetch([page(200, html)]);
+
+    const article = await extractArticle("https://finance.yahoo.com/story");
+
+    expect(article.content).toContain("swimming naked");
+    expect(article.content).not.toContain("Navigation item");
+    expect(article.wordCount).toBeGreaterThan(80);
+  });
+
+  it("reads a page whose copy is in same-origin JSX source", async () => {
+    const shell = `<!doctype html><html><head><title>ReMac — Your Mac. In your pocket.</title></head>
+<body><div id="root"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script type="text/babel" src="variations/page.jsx"></script>
+</body></html>`;
+    const source = `const font = '"SF Pro Text", -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+function Page() {
+  return (<section>
+    <h1>Your Mac. In your pocket.</h1>
+    <p>ReMac brings the entire macOS surface, terminals, files, screen, and keyboard, to a single fluid iPhone and iPad app that stays connected on the local network.</p>
+    <p>Every terminal is a thread. Pin one, scroll back through history, swipe to switch. Long-running jobs keep streaming when you put your phone away.</p>
+  </section>);
+}`;
+    const agents = installFetch([
+      page(200, shell),
+      page(200, source, { "content-type": "text/javascript; charset=utf-8" }),
+    ]);
+
+    const article = await extractArticle("https://example.com/");
+
+    expect(article.title).toBe("ReMac — Your Mac. In your pocket.");
+    expect(article.content).toContain("Every terminal is a thread");
+    expect(article.content).not.toContain("sans-serif");
+    expect(article.wordCount).toBeGreaterThan(40);
+    expect(agents).toEqual([BROWSER_AGENT, BROWSER_AGENT]);
+  });
+
+  it("still fails when the render source has no prose", async () => {
+    const shell = `<!doctype html><html><head><title>Empty</title></head>
+<body><div id="root"></div>
+<script type="text/babel" src="app.jsx"></script>
+</body></html>`;
+    installFetch([
+      page(200, shell),
+      page(200, "const value = 1;\nfunction run(){ return value; }\n", {
+        "content-type": "text/javascript",
+      }),
+    ]);
+
+    await expect(extractArticle("https://example.com/")).rejects.toMatchObject({
+      code: "no-content",
+    });
+  });
+
   it("fails when both identities are rejected", async () => {
     const agents = installFetch([
       page(403, "<html><title>Access Denied</title></html>"),
