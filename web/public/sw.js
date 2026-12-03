@@ -7,11 +7,15 @@
  *    Cloning it into the cache stalls the stream on a large article page,
  *    which made opening the app and an article feel slow. Offline falls
  *    back to /offline.html.
- *  - same-origin static assets (/_next/static/, /icons/): cache-first.
+ *  - same-origin static assets (/_next/static/, /icons/): cache-first,
+ *    but only when the response is actually cacheable. Dev chunks are
+ *    `Cache-Control: no-store` and their URLs stay stable across edits.
+ *    Caching those serves an old client bundle against new server HTML,
+ *    which breaks hydration.
  *  - activate: enable navigation preload and delete caches from older versions.
  */
 
-const CACHE_VERSION = "stash-v2";
+const CACHE_VERSION = "stash-v3";
 const OFFLINE_URL = "/offline.html";
 
 self.addEventListener("install", (event) => {
@@ -84,7 +88,7 @@ self.addEventListener("fetch", (event) => {
         (cached) =>
           cached ||
           fetch(request).then((response) => {
-            if (response.ok) {
+            if (response.ok && isCacheable(response)) {
               const copy = response.clone();
               caches
                 .open(CACHE_VERSION)
@@ -96,3 +100,9 @@ self.addEventListener("fetch", (event) => {
     );
   }
 });
+
+/** Production files are immutable. Dev files say no-store and must stay fresh. */
+function isCacheable(response) {
+  const cacheControl = response.headers.get("Cache-Control") || "";
+  return !/no-store|no-cache/i.test(cacheControl);
+}

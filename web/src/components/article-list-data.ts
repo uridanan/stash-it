@@ -9,6 +9,7 @@ export type ArticleListItem = {
   title: string;
   siteName: string | null;
   excerpt: string | null;
+  leadImageUrl?: string | null;
   readingMinutes: number;
   savedAt: Date | string;
   starred: boolean;
@@ -28,11 +29,26 @@ export function toRowData(
     url: sourceUrl(article.url),
     siteName: article.siteName,
     excerpt: article.excerpt,
+    leadImageUrl: displayImageUrl(article.leadImageUrl),
     readingMinutes: article.readingMinutes,
     savedAtLabel: formatSavedAt(article.savedAt),
     starred: article.starred,
     state: article.state.toUpperCase() === "ARCHIVED" ? "ARCHIVED" : "UNREAD",
   };
+}
+
+/** Only http(s) pictures are safe to hand to an <img>. Anything else is dropped. */
+export function displayImageUrl(value: string | null | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (url.protocol !== "http:" && url.protocol !== "https:") return null;
+    url.username = "";
+    url.password = "";
+    return url.href;
+  } catch {
+    return null;
+  }
 }
 
 /**

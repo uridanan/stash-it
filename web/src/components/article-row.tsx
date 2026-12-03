@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { announceArticleFlags } from "@/components/article-read";
 import { SelectCheckbox, useLongPressSelect, useSelection } from "@/components/article-selection";
@@ -16,12 +16,99 @@ export type ArticleRowData = {
   url: string | null;
   siteName: string | null;
   excerpt: string | null;
+  /** http(s) picture from the article, already checked by the list mapper. */
+  leadImageUrl: string | null;
   readingMinutes: number;
   savedAtLabel: string;
   starred: boolean;
   state: "UNREAD" | "ARCHIVED";
   tags: ArticleTagDTO[];
 };
+
+/** Height of the text itself, from the title to the last line, ignoring stretch. */
+function contentHeight(text: HTMLElement): number {
+  const first = text.firstElementChild;
+  const last = text.lastElementChild;
+  if (!(first instanceof HTMLElement) || !(last instanceof HTMLElement)) {
+    return text.getBoundingClientRect().height;
+  }
+  const top = first.getBoundingClientRect().top;
+  const bottom = last.getBoundingClientRect().bottom;
+  return Math.max(0, bottom - top);
+}
+
+/**
+ * Square picture as tall as the text block, so its bottom meets the last
+ * line. It is taken out of flow so the file's own pixel size cannot stretch
+ * the row past that line.
+ */
+function LeadImage({
+  src,
+  href,
+  onClick,
+  onError,
+  textRef,
+}: {
+  src: string;
+  href: string;
+  onClick: (event: React.MouseEvent) => void;
+  onError: () => void;
+  textRef: React.RefObject<HTMLDivElement | null>;
+}) {
+  const frameRef = useRef<HTMLAnchorElement>(null);
+
+  useLayoutEffect(() => {
+    const frame = frameRef.current;
+    const text = textRef.current;
+    if (!frame || !text) return;
+
+    const apply = () => {
+      const row = frame.parentElement;
+      if (!row) return;
+      const style = getComputedStyle(row);
+      const gap = parseFloat(style.columnGap || style.gap) || 0;
+      const pad = parseFloat(style.paddingRight) || 0;
+      // Half the row: a square taller than that only makes the text wrap
+      // more, so the picture can never catch the last line.
+      const max = Math.max(0, Math.floor((row.clientWidth - gap - pad) / 2));
+      const height = Math.min(max, Math.round(contentHeight(text)));
+      if (frame.offsetWidth === height && frame.offsetHeight === height) return;
+      const px = `${height}px`;
+      frame.style.width = px;
+      frame.style.height = px;
+    };
+
+    apply();
+    const observer = new ResizeObserver(apply);
+    observer.observe(text);
+    return () => observer.disconnect();
+  }, [textRef]);
+
+  return (
+    <Link
+      ref={frameRef}
+      href={href}
+      onClick={onClick}
+      tabIndex={-1}
+      aria-hidden
+      className="relative z-0 block min-h-0 min-w-0 shrink-0 self-end overflow-hidden"
+    >
+      {/* Publisher images are arbitrary remote URLs. A plain img lets the
+          browser fetch them; the image optimizer would proxy every host. */}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={src}
+        alt=""
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        draggable={false}
+        onError={onError}
+        className="absolute inset-0 h-full w-full rounded-lg bg-slate-100 object-cover ring-1 ring-slate-900/10"
+      />
+    </Link>
+  );
+}
 
 export function ArticleRow({
   article,
@@ -35,7 +122,13 @@ export function ArticleRow({
   const pathname = usePathname();
   const searchParams = useSearchParams();
   const [busy, setBusy] = useState(false);
+  const [failedImage, setFailedImage] = useState<string | null>(null);
+  const textRef = useRef<HTMLDivElement>(null);
   const selected = searchParams.get("article") === article.id;
+  const leadImageUrl =
+    article.leadImageUrl && article.leadImageUrl !== failedImage
+      ? article.leadImageUrl
+      : null;
   // Present only inside a SelectionProvider — the lists that support picking
   // several articles at once.
   const selection = useSelection();
@@ -133,8 +226,8 @@ export function ArticleRow({
         selected ? "lg:-mx-3 lg:rounded-lg lg:border-transparent lg:bg-violet-50 lg:px-3" : ""
       } ${picked ? "max-lg:bg-violet-200/70 lg:bg-violet-50/60" : ""}`}
     >
-      <div className="pr-2">
-        <div className="min-w-0">
+      <div className={`flex items-start gap-3 ${leadImageUrl ? "pr-4" : "pr-2"}`}>
+        <div ref={textRef} className="min-w-0 flex-1">
         <Link
           href={`/article/${article.id}`}
           onClick={handleOpen}
@@ -179,6 +272,15 @@ export function ArticleRow({
           </div>
         )}
         </div>
+        {leadImageUrl && (
+          <LeadImage
+            src={leadImageUrl}
+            href={`/article/${article.id}`}
+            onClick={handleOpen}
+            onError={() => setFailedImage(leadImageUrl)}
+            textRef={textRef}
+          />
+        )}
       </div>
 
       <div className="pointer-events-none hidden items-center gap-1 lg:absolute lg:right-0 lg:top-3 lg:z-10 lg:flex lg:rounded-lg lg:border lg:border-slate-200 lg:bg-white lg:px-1 lg:py-0.5 lg:opacity-0 lg:shadow-sm lg:transition-opacity lg:group-hover:pointer-events-auto lg:group-hover:opacity-100 lg:group-focus-within:pointer-events-auto lg:group-focus-within:opacity-100">
