@@ -42,9 +42,10 @@ function contentHeight(text: HTMLElement): number {
 }
 
 /**
- * Square picture as tall as the text block, so its bottom meets the last
- * line. It is taken out of flow so the file's own pixel size cannot stretch
- * the row past that line.
+ * Square lead picture. On a phone it stays a thumbnail (about 28% of the
+ * card) and sits with the title. On the desktop list it grows with the text
+ * block, up to half the row, so its bottom can meet the last line. The
+ * file's own pixel size is ignored so it cannot stretch the row.
  */
 function LeadImage({
   src,
@@ -72,9 +73,16 @@ function LeadImage({
       const style = getComputedStyle(row);
       const gap = parseFloat(style.columnGap || style.gap) || 0;
       const pad = parseFloat(style.paddingRight) || 0;
-      // Half the row: a square taller than that only makes the text wrap
-      // more, so the picture can never catch the last line.
-      const max = Math.max(0, Math.floor((row.clientWidth - gap - pad) / 2));
+      const budget = Math.max(0, row.clientWidth - gap - pad);
+      // Below the desktop split (lg), the card is the full screen. A square
+      // half that wide crowds the title, so the thumbnail stays within
+      // 25–30% of the card. At lg and up, half the row is the limit: a
+      // square taller than that only makes the text wrap more, and the
+      // picture can never catch the last line.
+      const stacked = !window.matchMedia("(min-width: 1024px)").matches;
+      const max = stacked
+        ? Math.min(budget, Math.floor(row.clientWidth * 0.28))
+        : Math.floor(budget / 2);
       const height = Math.min(max, Math.round(contentHeight(text)));
       if (frame.offsetWidth === height && frame.offsetHeight === height) return;
       const px = `${height}px`;
@@ -85,7 +93,12 @@ function LeadImage({
     apply();
     const observer = new ResizeObserver(apply);
     observer.observe(text);
-    return () => observer.disconnect();
+    const media = window.matchMedia("(min-width: 1024px)");
+    media.addEventListener("change", apply);
+    return () => {
+      observer.disconnect();
+      media.removeEventListener("change", apply);
+    };
   }, [textRef]);
 
   return (
@@ -95,7 +108,7 @@ function LeadImage({
       onClick={onClick}
       tabIndex={-1}
       aria-hidden
-      className="relative z-0 block min-h-0 min-w-0 shrink-0 self-end overflow-hidden"
+      className="relative z-0 block min-h-0 min-w-0 shrink-0 self-start overflow-hidden lg:self-end"
     >
       {/* Publisher images are arbitrary remote URLs. A plain img lets the
           browser fetch them; the image optimizer would proxy every host. */}
