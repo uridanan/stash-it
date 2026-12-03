@@ -26,6 +26,11 @@ import {
 } from "@/components/listen/wrap-sentences";
 import { announceArticleRead } from "@/components/article-read";
 import { useWakeLock } from "@/components/use-wake-lock";
+import {
+  homeQueueForArticle,
+  markOpenedFromHome,
+  readHomeListen,
+} from "@/components/listen/home-queue";
 
 /**
  * Owns listen-mode state for the whole app.
@@ -55,6 +60,15 @@ export type ListenStatus = "idle" | "playing" | "paused";
 export interface ListenQueue {
   tagSlug: string;
   tagName: string;
+  /**
+   * Set when the queue is a list rather than a collection. Desktop hops stay
+   * on this path (`/` for Home) instead of `/tags/[slug]`.
+   */
+  listPath?: string;
+  /** Search and sort that defined a list queue. Omitted when they are the defaults. */
+  q?: string;
+  sort?: string;
+  order?: string;
   articleIds: string[];
   index: number;
   /**
@@ -65,6 +79,26 @@ export interface ListenQueue {
    * sessionStorage.
    */
   autoplay: boolean;
+}
+
+/** Home, as a playlist starting at the article being opened. Null otherwise. */
+function homeQueueFrom(articleId: string): ListenQueue | null {
+  const match = homeQueueForArticle(readHomeListen(), articleId, {
+    pathname: window.location.pathname,
+    search: window.location.search,
+  });
+  if (!match) return null;
+  return {
+    tagSlug: "",
+    tagName: "Home",
+    listPath: "/",
+    ...(match.q ? { q: match.q } : {}),
+    ...(match.sort ? { sort: match.sort } : {}),
+    ...(match.order ? { order: match.order } : {}),
+    articleIds: match.articleIds,
+    index: match.index,
+    autoplay: true,
+  };
 }
 
 export interface ListenRootMeta {
@@ -161,6 +195,12 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [tab, setTabState] = useState<ReaderTab>("summary");
   const [queue, setQueue] = useState<ListenQueue | null>(null);
+  /**
+   * The queue `goTo` actually reads. Playback callbacks close over the goTo
+   * from the moment play() was called, which is before a setState from that
+   * same click has rendered — the ref is updated synchronously in saveQueue.
+   */
+  const queueRef = useRef<ListenQueue | null>(null);
   const [autoStart, setAutoStart] = useState(false);
   /** Account setting: mark an article read once narration reaches its end. */
   const markReadOnListenRef = useRef(false);
@@ -190,6 +230,7 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
         pendingListenRef.current = pending;
         window.sessionStorage.removeItem(LISTEN_NOW_KEY);
         window.sessionStorage.removeItem(QUEUE_KEY);
+        queueRef.current = null;
         setQueue(null);
         setStatus("playing");
         setAutoStart(true);
@@ -197,6 +238,7 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
         const raw = window.sessionStorage.getItem(QUEUE_KEY);
         if (raw) {
           const restored = JSON.parse(raw) as ListenQueue;
+          queueRef.current = restored;
           setQueue(restored);
           // Mid-playlist: pick up where the previous page left off as soon as
           // the article registers itself.
@@ -235,6 +277,7 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const saveQueue = useCallback((next: ListenQueue | null) => {
+    queueRef.current = next;
     setQueue(next);
     try {
       if (next) window.sessionStorage.setItem(QUEUE_KEY, JSON.stringify(next));
@@ -310,16 +353,26 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
   }, [root]);
 
   /**
-   * Where a queued article lives. Routing through the collection rather than
+   * Where a queued article lives. Routing through the list rather than
    * straight to /article keeps the desktop split view — the running order stays
    * beside whatever is playing.
    */
-  const queueHref = useCallback((tagSlug: string, articleId: string) => {
+  const queueHref = useCallback((current: ListenQueue, articleId: string) => {
     // Below lg the split view renders the list only, so routing through the
-    // collection would leave nothing on screen to narrate. Match what the rows
+    // list would leave nothing on screen to narrate. Match what the rows
     // themselves do and go to the standalone reader instead.
     const splitView = window.matchMedia("(min-width: 1024px)").matches;
     if (!splitView) return `/article/${encodeURIComponent(articleId)}`;
+
+    if (current.listPath) {
+      const params = new URLSearchParams();
+      if (current.q) params.set("q", current.q);
+      if (current.sort) params.set("sort", current.sort);
+      if (current.order) params.set("order", current.order);
+      params.set("article", articleId);
+      const qs = params.toString();
+      return `${current.listPath}${qs ? `?${qs}` : ""}`;
+    }
 
     const params = new URLSearchParams({ article: articleId });
     // Carry the unread filter across, or starting a playlist would silently
@@ -327,26 +380,32 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
     if (new URLSearchParams(window.location.search).get("unread") === "1") {
       params.set("unread", "1");
     }
-    return `/tags/${encodeURIComponent(tagSlug)}?${params}`;
+    return `/tags/${encodeURIComponent(current.tagSlug)}?${params}`;
   }, []);
 
   /** Moves the queue by `delta`, navigating to that article. Returns false at the end. */
   const goTo = useCallback(
     (delta: number): boolean => {
-      if (!queue) return false;
-      const nextIndex = queue.index + delta;
-      if (nextIndex < 0 || nextIndex >= queue.articleIds.length) return false;
+      const current = queueRef.current;
+      if (!current) return false;
+      const nextIndex = current.index + delta;
+      if (nextIndex < 0 || nextIndex >= current.articleIds.length) return false;
+
+      const nextId = current.articleIds[nextIndex];
+      // The phone reader is a different route. Remember that this next row
+      // still belongs to the Home list, so a later listen continues it.
+      if (current.listPath === "/") markOpenedFromHome(nextId);
 
       advancingRef.current = true;
       engineRef.current?.stop();
       setStatus("playing");
       setActiveIndex(-1);
-      saveQueue({ ...queue, index: nextIndex, autoplay: true });
+      saveQueue({ ...current, index: nextIndex, autoplay: true });
       setAutoStart(true);
-      router.push(queueHref(queue.tagSlug, queue.articleIds[nextIndex]));
+      router.push(queueHref(current, nextId));
       return true;
     },
-    [queue, queueHref, router, saveQueue],
+    [queueHref, router, saveQueue],
   );
 
   /** Whether this device can speak the registered article's language. */
@@ -438,7 +497,7 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
       // half of the "Won't narrate" tag.
       if (bodyCount === 0) {
         // Nothing narratable here. In a queue that is a skip, not an error.
-        if (queue) {
+        if (queueRef.current) {
           setNotice("Nothing to read in that one — skipping.");
           if (goTo(1)) return;
           saveQueue(null);
@@ -463,7 +522,6 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
       collect,
       goTo,
       makeEvents,
-      queue,
       rate,
       root,
       saveQueue,
@@ -472,7 +530,16 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
     ],
   );
 
-  const start = useCallback(() => startFrom(0), [startFrom]);
+  const start = useCallback(() => {
+    // Attach Home before speaking. The queue has to be in the ref this click
+    // closes over, and speaking cannot wait on a fetch — iOS drops it.
+    const articleId = root?.articleId;
+    if (articleId && !queueRef.current) {
+      const home = homeQueueFrom(articleId);
+      if (home) saveQueue(home);
+    }
+    startFrom(0);
+  }, [root, saveQueue, startFrom]);
 
   // Auto-start once the next article's content has registered itself.
   useEffect(() => {
@@ -597,13 +664,20 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
   const playQueue = useCallback(
     (tagSlug: string, tagName: string, articleIds: string[]) => {
       if (articleIds.length === 0) return;
+      const next: ListenQueue = {
+        tagSlug,
+        tagName,
+        articleIds,
+        index: 0,
+        autoplay: true,
+      };
       advancingRef.current = true;
       pendingListenRef.current = null;
       engineRef.current?.stop();
-      saveQueue({ tagSlug, tagName, articleIds, index: 0, autoplay: true });
+      saveQueue(next);
       setStatus("playing");
       setAutoStart(true);
-      router.push(queueHref(tagSlug, articleIds[0]));
+      router.push(queueHref(next, articleIds[0]));
     },
     [queueHref, router, saveQueue],
   );
@@ -612,6 +686,24 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
     (articleId: string) => {
       if (root?.articleId === articleId) {
         start();
+        return;
+      }
+      // A row on the Home list: open it already inside that playlist, at its
+      // own position, the same way the reader's Listen button does.
+      const home = queueRef.current ? null : homeQueueFrom(articleId);
+      if (home) {
+        advancingRef.current = true;
+        pendingListenRef.current = null;
+        try {
+          window.sessionStorage.removeItem(LISTEN_NOW_KEY);
+        } catch {
+          // Best effort only.
+        }
+        engineRef.current?.stop();
+        saveQueue(home);
+        setStatus("playing");
+        setAutoStart(true);
+        router.push(queueHref(home, articleId));
         return;
       }
       pendingListenRef.current = articleId;
@@ -634,7 +726,7 @@ export function ListenProvider({ children }: { children: React.ReactNode }) {
       }
       router.push(`/article/${encodeURIComponent(articleId)}`);
     },
-    [root, router, saveQueue, start],
+    [queueHref, root, router, saveQueue, start],
   );
 
   const next = useCallback(() => {

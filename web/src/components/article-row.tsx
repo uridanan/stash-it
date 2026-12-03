@@ -5,6 +5,10 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useLayoutEffect, useRef, useState } from "react";
 
 import { announceArticleFlags } from "@/components/article-read";
+import {
+  forgetHomeListenOrigin,
+  markOpenedFromHome,
+} from "@/components/listen/home-queue";
 import { SelectCheckbox, useLongPressSelect, useSelection } from "@/components/article-selection";
 import { CheckIcon, TrashIcon } from "@/components/icons";
 import { TagChips } from "@/components/tag-chips";
@@ -146,6 +150,10 @@ export function ArticleRow({
   function handleOpen(e: React.MouseEvent) {
     if (press.interceptOpen(e)) return;
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    // Record this before the phone follows the link off Home. A listen started
+    // on the article page can then continue through the list it came from.
+    if (pathname === "/") markOpenedFromHome(article.id);
+    else forgetHomeListenOrigin();
     if (!window.matchMedia("(min-width: 1024px)").matches) return;
     e.preventDefault();
     const params = new URLSearchParams(searchParams);

@@ -149,6 +149,49 @@ export async function libraryCounts(userId: string): Promise<LibraryCounts> {
   return { unread, read, starred };
 }
 
+/** Shared by the paged list and the id list, so a queue cannot drift from the screen. */
+function listFilter({
+  userId,
+  state,
+  starred,
+  q,
+  tagId,
+}: Omit<ListArticlesParams, "sort" | "order" | "cursor" | "limit">) {
+  return {
+    userId,
+    ...(state !== undefined ? { state } : {}),
+    ...(starred !== undefined ? { starred } : {}),
+    ...(tagId !== undefined ? { tags: { some: { tagId } } } : {}),
+    ...(q
+      ? {
+          OR: [
+            { title: { contains: q, mode: "insensitive" as const } },
+            { excerpt: { contains: q, mode: "insensitive" as const } },
+            { siteName: { contains: q, mode: "insensitive" as const } },
+            // Full text and tags too, so "that piece about ospreys" is
+            // findable when the word never made it into the title.
+            { content: { contains: q, mode: "insensitive" as const } },
+            {
+              tags: {
+                some: {
+                  tag: { name: { contains: q, mode: "insensitive" as const } },
+                },
+              },
+            },
+          ],
+        }
+      : {}),
+  };
+}
+
+function listOrder(sort: ArticleSort, order: SortOrder) {
+  return sort === "published"
+    ? // Most saved pages declare no published date; they belong at the end
+      // under either direction rather than crowding out the ones that do.
+      [{ publishedAt: { sort: order, nulls: "last" as const } }, { id: "desc" as const }]
+    : [{ savedAt: order }, { id: "desc" as const }];
+}
+
 /**
  * List a user's articles with keyset pagination (cursor = id of the last item
  * of the previous page). q matches title/excerpt/siteName, case-insensitive.
@@ -172,37 +215,8 @@ export async function listArticles({
   const take = Math.min(Math.max(limit, 1), MAX_LIST_LIMIT);
 
   const rows = await prisma.article.findMany({
-    where: {
-      userId,
-      ...(state !== undefined ? { state } : {}),
-      ...(starred !== undefined ? { starred } : {}),
-      ...(tagId !== undefined ? { tags: { some: { tagId } } } : {}),
-      ...(q
-        ? {
-            OR: [
-              { title: { contains: q, mode: "insensitive" } },
-              { excerpt: { contains: q, mode: "insensitive" } },
-              { siteName: { contains: q, mode: "insensitive" } },
-              // Full text and tags too, so "that piece about ospreys" is
-              // findable when the word never made it into the title.
-              { content: { contains: q, mode: "insensitive" } },
-              {
-                tags: {
-                  some: {
-                    tag: { name: { contains: q, mode: "insensitive" } },
-                  },
-                },
-              },
-            ],
-          }
-        : {}),
-    },
-    orderBy:
-      sort === "published"
-        ? // Most saved pages declare no published date; they belong at the end
-          // under either direction rather than crowding out the ones that do.
-          [{ publishedAt: { sort: order, nulls: "last" } }, { id: "desc" }]
-        : [{ savedAt: order }, { id: "desc" }],
+    where: listFilter({ userId, state, starred, q, tagId }),
+    orderBy: listOrder(sort, order),
     select: LIST_SELECT,
     take: take + 1,
     ...(cursor ? { cursor: { id: cursor }, skip: 1 } : {}),
@@ -214,6 +228,30 @@ export async function listArticles({
     articles: page,
     nextCursor: hasMore ? page[page.length - 1].id : null,
   };
+}
+
+/**
+ * Every id in a list, in list order.
+ *
+ * The paged endpoint is for drawing rows. A listen queue has to know what
+ * comes after the last row the reader has scrolled to, and it has to know it
+ * before they press play — the first utterance cannot wait on a request.
+ */
+export async function listArticleIds({
+  userId,
+  state,
+  starred,
+  q,
+  tagId,
+  sort = DEFAULT_SORT,
+  order = DEFAULT_ORDER,
+}: Omit<ListArticlesParams, "cursor" | "limit">): Promise<string[]> {
+  const rows = await prisma.article.findMany({
+    where: listFilter({ userId, state, starred, q, tagId }),
+    orderBy: listOrder(sort, order),
+    select: { id: true },
+  });
+  return rows.map((row) => row.id);
 }
 
 /** Fetch a single article (with content), scoped to the owning user. */

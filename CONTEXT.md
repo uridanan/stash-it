@@ -19,7 +19,7 @@ maintenance: >
   Update when a decision is made that future work could reasonably get wrong,
   or when a bug is found whose cause was non-obvious. Do not log routine
   changes — git history already has those.
-updated: 2026-11-26
+updated: 2026-12-03
 head_commit: 26f81b8
 ---
 
@@ -126,7 +126,12 @@ Added since, and absent from PLAN.md:
   `User.markReadOnListen` is the one listening setting on the account. Rewind
   is an estimate: the native engine's `exactSeek` is false. Screen-off
   playback needs a future engine that can drive a real `<audio>` element.
-  The player calls the engine interface only.
+  The player calls the engine interface only. Listening from Home queues that
+  list — current search and sort, every row, not only the ones scrolled into
+  view — and starts at the article that was opened, then plays the next ones.
+  The ordered ids are loaded with the list (`GET /api/articles/ids`) so the
+  first `speak()` still happens inside the click. An article opened on its own
+  URL, or from Read, Starred, or a collection, stays a single track.
 - **Instapaper CSV import** (Settings → Your data). The export has URLs and
   metadata and no article text, so rows land as stubs and a fetch job fills
   them in. Read, unread, and star always come from the folder, including when
@@ -224,6 +229,17 @@ Kindle gets the EPUB, not the PDF, because Amazon reflows EPUB.
 name and nothing else references it, so a stale `/tags/old-name` 404s. A name
 another collection already has is refused rather than suffixed — quietly
 creating "reading-2" would hide exactly the situation merge exists for.
+
+**Listening from Home continues down the Home list.** The reader's Listen
+button, and Listen on a single selected Home row, open the player with Home
+as the playlist, positioned on the article that was opened, and the next row
+starts when it finishes. Home's order is whatever search and sort are on
+screen, including rows not yet scrolled to; that id list is fetched when Home
+opens because the first utterance cannot wait on a request. The standalone
+`/article` page only inherits the list when the row was opened from Home —
+Read, Starred, a collection, or a direct link stay one track. On a phone the
+queue still steps through `/article` routes; on a desktop it stays in the
+Home split view.
 
 **Merge keeps the target's running order.** Incoming articles append after
 what the target already holds rather than interleaving, an article in both

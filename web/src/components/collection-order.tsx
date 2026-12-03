@@ -24,6 +24,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { announceArticleFlags, onArticleFlags } from "@/components/article-read";
 import { CheckIcon, ChevronLeftIcon, HeadphonesIcon, TagIcon, TrashIcon } from "@/components/icons";
+import { forgetHomeListenOrigin } from "@/components/listen/home-queue";
 import { useListen } from "@/components/listen/listen-provider";
 import {
   SelectCheckbox,
@@ -496,6 +497,9 @@ function SortableRow({
     if (press.interceptOpen(event)) return;
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     if (event.button !== 0) return;
+    // This row was not opened from Home, even when the phone then lands on
+    // the same /article route Home uses.
+    forgetHomeListenOrigin();
     if (!window.matchMedia("(min-width: 1024px)").matches) return;
     event.preventDefault();
     const params = new URLSearchParams(searchParams);

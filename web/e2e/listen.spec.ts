@@ -11,6 +11,7 @@ declare global {
 }
 
 const ARTICLE_URL = `${E2E_BASE_URL}/test-article.html`;
+const SECOND_URL = `${E2E_BASE_URL}/test-article.html?second=1`;
 const ARTICLE_TITLE = "The Quiet Revival of Slow Reading";
 const SEEDED_SUMMARY = "THE NEWS\nA short seeded summary sentence.";
 /** A distinctive phrase from the article body, absent from the summary. */
@@ -176,6 +177,8 @@ test("starting playback narrates the title first, then the article", async () =>
   await page.getByTestId("listen-start").click();
 
   await expect(page.getByTestId("listen-player")).toBeVisible();
+  // Opened by its own URL, not from Home, so this stays a single track.
+  await expect(page.getByTestId("listen-queue-position")).toBeHidden();
   await expect.poll(spokenCount).toBeGreaterThan(1);
 
   const spoken = await page.evaluate(() => window.__spoken);
@@ -348,4 +351,90 @@ test("in the card layout, the summary is narrated before the article", async () 
   expect(articleAt).toBeGreaterThan(summaryAt);
   // Chunk 0 is always the title.
   expect(spoken[0]).toBe(ARTICLE_TITLE);
+});
+
+/** Home, with its ordered ids already stored for the player. */
+async function openHome(p: Page): Promise<void> {
+  const ready = p.waitForResponse(
+    (res) => res.url().includes("/api/articles/ids") && res.ok(),
+  );
+  await p.goto("/");
+  await ready;
+  await expect
+    .poll(() =>
+      p.evaluate(() => {
+        const raw = sessionStorage.getItem("stash:home-listen");
+        return raw ? (JSON.parse(raw).articleIds as string[]).length : 0;
+      }),
+    )
+    .toBeGreaterThan(1);
+}
+
+test("listening from Home continues through the list, starting at the opened article", async () => {
+  const saved = await page.request.post("/api/articles", { data: { url: SECOND_URL } });
+  expect(saved.ok()).toBe(true);
+
+  await openHome(page);
+  const rows = page.getByTestId("article-row");
+  await expect(rows).toHaveCount(2);
+
+  // Newest first, so the article that was already here is second in the list.
+  const secondId = new URL(
+    (await rows.nth(1).getByRole("link").first().getAttribute("href")) ?? "",
+    E2E_BASE_URL,
+  ).pathname.split("/").pop();
+  await rows.nth(1).getByRole("link").first().click();
+  await page.waitForURL(new RegExp(`article=${secondId}`));
+  await expect(page.getByTestId("listen-start")).toBeEnabled();
+
+  await page.getByTestId("listen-start").click();
+  await expect(page.getByTestId("listen-queue-position")).toContainText("Home 2/2");
+
+  // Already the last row: playback stays on this article.
+  const url = page.url();
+  await expect.poll(spokenCount).toBeGreaterThan(2);
+  expect(page.url()).toBe(url);
+  expect(new URL(page.url()).pathname).toBe("/");
+  await expect(page.getByTestId("listen-queue-position")).toContainText("Home 2/2");
+  await page.getByTestId("listen-stop").click();
+
+  // The first row plays, then the next one starts on its own.
+  const firstId = new URL(
+    (await rows.nth(0).getByRole("link").first().getAttribute("href")) ?? "",
+    E2E_BASE_URL,
+  ).pathname.split("/").pop();
+  await rows.nth(0).getByRole("link").first().click();
+  await page.waitForURL(new RegExp(`article=${firstId}`));
+  await expect(page.getByTestId("listen-start")).toBeEnabled();
+  const firstUrl = page.url();
+  await page.getByTestId("listen-start").click();
+  await expect(page.getByTestId("listen-queue-position")).toContainText("Home 1/2");
+
+  await expect.poll(() => page.url(), { timeout: 60_000 }).not.toBe(firstUrl);
+  await expect(page.getByTestId("listen-queue-position")).toContainText("Home 2/2");
+  expect(new URL(page.url()).pathname).toBe("/");
+  await page.getByTestId("listen-stop").click();
+});
+
+test("a phone keeps playing the Home list after opening an article", async () => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  try {
+    await openHome(page);
+    const rows = page.getByTestId("article-row");
+    await expect(rows).toHaveCount(2);
+    await rows.nth(0).getByRole("link").first().click();
+    await page.waitForURL(/\/article\//);
+    await expect(page.getByTestId("listen-start")).toBeEnabled();
+
+    await page.getByTestId("listen-start").click();
+    await expect(page.getByTestId("listen-queue-position")).toContainText("Home 1/2");
+    const firstUrl = page.url();
+
+    await expect.poll(() => page.url(), { timeout: 60_000 }).not.toBe(firstUrl);
+    await expect(page.getByTestId("listen-queue-position")).toContainText("Home 2/2");
+    expect(page.url()).toMatch(/\/article\//);
+    await page.getByTestId("listen-stop").click();
+  } finally {
+    await page.setViewportSize({ width: 1280, height: 720 });
+  }
 });

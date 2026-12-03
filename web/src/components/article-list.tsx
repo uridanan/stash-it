@@ -1,8 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { onArticleFlags } from "@/components/article-read";
+import {
+  forgetHomeListenOrigin,
+  publishHomeFull,
+  publishHomePage,
+} from "@/components/listen/home-queue";
 import { ArticleRow, type ArticleRowData } from "@/components/article-row";
 import { toRowData } from "@/components/article-list-data";
 import {
@@ -124,6 +129,8 @@ export function ArticleList({
 
   const { extra, cursor, failed } = state;
   const rows = articles.concat(extra);
+  const rowKey = rows.map((row) => row.id).join(" ");
+  const listQuery = `${page?.state ?? ""}|${page?.starred ? "1" : "0"}|${page?.q ?? ""}|${page?.sort ?? ""}|${page?.order ?? ""}`;
   const sentinelRef = useRef<HTMLDivElement>(null);
   const loadingRef = useRef(false);
   const [loading, setLoading] = useState(false);
@@ -186,6 +193,51 @@ export function ArticleList({
       observer.disconnect();
     };
   }, [cursor, failed, page]);
+
+  // Home is the playlist when Listen starts from here. Publish the rows on
+  // screen immediately, then the full order so articles below the fold are
+  // included. Other lists clear the "opened from Home" mark.
+  useLayoutEffect(() => {
+    if (window.location.pathname !== "/") {
+      forgetHomeListenOrigin();
+      return;
+    }
+    if (!page || page.state !== "unread" || page.starred) return;
+    publishHomePage({
+      q: page.q ?? "",
+      sort: page.sort ?? "",
+      order: page.order ?? "",
+      articleIds: rowKey ? rowKey.split(" ") : [],
+    });
+  }, [listQuery, page, rowKey]);
+
+  useEffect(() => {
+    if (window.location.pathname !== "/") return;
+    if (!page || page.state !== "unread" || page.starred) return;
+    const q = page.q ?? "";
+    const sort = page.sort ?? "";
+    const order = page.order ?? "";
+    const params = new URLSearchParams();
+    params.set("state", "unread");
+    if (q) params.set("q", q);
+    if (sort) params.set("sort", sort);
+    if (order) params.set("order", order);
+
+    let cancelled = false;
+    fetch(`/api/articles/ids?${params}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((body: { ids?: unknown } | null) => {
+        if (cancelled || !body || !Array.isArray(body.ids)) return;
+        const ids = body.ids.filter((id): id is string => typeof id === "string");
+        publishHomeFull({ q, sort, order, articleIds: ids });
+      })
+      .catch(() => {
+        // The rows already on screen still seed the queue.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [articles, listQuery, page]);
 
   const retain = page?.starred
     ? "starred"
