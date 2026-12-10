@@ -2,6 +2,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { Readability } from "@mozilla/readability";
 import { articleFromClientSource, clientSources } from "@/lib/client-source";
 import { sanitizeArticleHtml } from "@/lib/sanitize";
+import { urlAfterRedirect } from "@/lib/source-url";
 
 const FETCH_TIMEOUT_MS = 15_000;
 const MAX_REDIRECTS = 10;
@@ -13,6 +14,16 @@ const MAX_BODY_BYTES = 5 * 1024 * 1024; // 5MB
  */
 const BROWSER_USER_AGENT =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+/**
+ * Must match the Chrome version in BROWSER_USER_AGENT. A Chrome token with
+ * client hints from a different version is one of the signals Google uses
+ * to refuse a request.
+ */
+const BROWSER_CLIENT_HINTS: Record<string, string> = {
+  "sec-ch-ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+  "sec-ch-ua-mobile": "?0",
+  "sec-ch-ua-platform": '"macOS"',
+};
 /**
  * Used only after the browser fetch is blocked. Times of Israel puts a
  * Cloudflare managed challenge in front of clients that don't run JavaScript,
@@ -58,6 +69,11 @@ export interface ExtractedArticle {
   lang: string | null;
   /** Signals for automatic tagging that are only visible during extraction. */
   signals: ExtractionSignals;
+  /**
+   * The page after redirects. A save stores this, so a share link is kept as
+   * the article it opened.
+   */
+  url: string;
 }
 
 /**
@@ -141,6 +157,56 @@ function isBotWall(res: Response): boolean {
   return /challenge/i.test(mitigated);
 }
 
+/**
+ * What Chrome sends on a top-level navigation.
+ *
+ * Google's share resolver (www.google.com/share.google) answers a bare
+ * user-agent with 403 from Cloud Run, and answers a navigation that carries
+ * the page it just left. The referer is the previous hop: the full URL on
+ * the same origin, and only the origin when the host changes, which is
+ * Chrome's strict-origin-when-cross-origin default.
+ */
+function documentHeaders(
+  userAgent: string,
+  current: URL,
+  referer: URL | null,
+  cookie: string | null,
+  post: boolean,
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "user-agent": userAgent,
+    accept:
+      "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "accept-language": "en-US,en;q=0.9",
+  };
+  if (!post) {
+    headers["upgrade-insecure-requests"] = "1";
+    headers["sec-fetch-dest"] = "document";
+    headers["sec-fetch-mode"] = "navigate";
+    headers["sec-fetch-user"] = "?1";
+    const sameOrigin = referer !== null && referer.origin === current.origin;
+    headers["sec-fetch-site"] = referer === null ? "none" : sameOrigin ? "same-origin" : "cross-site";
+    if (userAgent === BROWSER_USER_AGENT) {
+      Object.assign(headers, BROWSER_CLIENT_HINTS);
+    }
+  }
+  if (post) headers["content-type"] = "application/x-www-form-urlencoded";
+  if (referer) {
+    headers.referer =
+      referer.origin === current.origin ? referer.toString() : `${referer.origin}/`;
+  }
+  if (cookie) headers.cookie = cookie;
+  return headers;
+}
+
+function fetchFailureDetail(err: unknown): string {
+  if (err instanceof Error && err.cause instanceof Error && err.cause.message) {
+    return err.cause.message;
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return "fetch failed";
+}
+
 /** Follow redirects manually, carrying cookies set along the chain. */
 async function followRedirects(
   startUrl: URL,
@@ -150,6 +216,7 @@ async function followRedirects(
 ): Promise<FollowedResponse> {
   let current = startUrl;
   let init = post;
+  let referer: URL | null = null;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     const cookie = jar.headerFor(current.hostname);
@@ -157,19 +224,22 @@ async function followRedirects(
     try {
       res = await fetch(current.toString(), {
         method: init ? "POST" : "GET",
-        headers: {
-          "user-agent": userAgent,
-          accept:
-            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-          ...(init ? { "content-type": "application/x-www-form-urlencoded" } : {}),
-          ...(cookie ? { cookie } : {}),
-        },
+        headers: documentHeaders(userAgent, current, referer, cookie, Boolean(init)),
         ...(init ? { body: init.body } : {}),
         redirect: "manual",
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       });
-    } catch {
-      throw new ExtractionError("fetch-failed", `Could not fetch ${current}`);
+    } catch (err) {
+      // Node 22's default header limit is 16KB. Yahoo's article responses
+      // carry about 40KB of headers, so this is the failure Cloud Run
+      // reports as "Could not fetch" — the response never becomes a status.
+      // The process has to be started with --max-http-header-size (see
+      // docker-entrypoint.sh); the detail stays in the message so a missing
+      // flag is visible.
+      throw new ExtractionError(
+        "fetch-failed",
+        `Could not fetch ${current} (${fetchFailureDetail(err)})`,
+      );
     }
 
     jar.store(res.headers.getSetCookie(), current.hostname);
@@ -186,6 +256,7 @@ async function followRedirects(
       if (next.protocol !== "http:" && next.protocol !== "https:") {
         throw new ExtractionError("fetch-failed", `Bad redirect scheme: ${next.protocol}`);
       }
+      referer = current;
       current = next;
       init = undefined; // redirected POSTs continue as GET
       continue;
@@ -194,6 +265,23 @@ async function followRedirects(
   }
 
   throw new ExtractionError("fetch-failed", `Too many redirects for ${startUrl}`);
+}
+
+/**
+ * Google answers a share code it will not resolve with this page.
+ *
+ * The original 301 is cacheable for 30 days, so a browser that followed the
+ * link once keeps opening the article after Google has stopped publishing
+ * the destination. A fresh request, which is all the server can make, only
+ * gets here.
+ */
+function isDeadShareLink(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.hostname === "share.google" && parsed.pathname === "/error";
+  } catch {
+    return false;
+  }
 }
 
 function assertHtmlResponse(res: Response, url: URL): string {
@@ -278,15 +366,25 @@ async function fetchDocument(
 
 async function fetchHtml(url: URL): Promise<FetchedDocument> {
   const asBrowser = await fetchDocument(url, BROWSER_USER_AGENT);
-  if (asBrowser) return asBrowser;
+  if (asBrowser) return acceptFetched(asBrowser);
 
   // Browser identity was refused. Preview crawlers are allowlisted by some
   // of the same hosts (Times of Israel). A fresh jar: the challenge cookies
   // from the rejected attempt are not what the allowlisted agent needs.
   const asPreview = await fetchDocument(url, PREVIEW_USER_AGENT);
-  if (asPreview) return asPreview;
+  if (asPreview) return acceptFetched(asPreview);
 
   throw new ExtractionError("http-error", `HTTP 403 for ${url}`);
+}
+
+function acceptFetched(fetched: FetchedDocument): FetchedDocument {
+  if (isDeadShareLink(fetched.finalUrl)) {
+    throw new ExtractionError(
+      "no-content",
+      "Google did not return a destination for this share link. If your browser still opens the article, save that page's address.",
+    );
+  }
+  return fetched;
 }
 
 async function readBodyCapped(res: Response, contentType: string): Promise<string> {
@@ -679,6 +777,7 @@ export async function extractArticle(url: string): Promise<ExtractedArticle> {
       publishedAt: parseDate(parsed?.publishedTime) ?? metaPublishedAt,
       lang: collapseWhitespace(parsed?.lang ?? "") || htmlLang,
       signals,
+      url: urlAfterRedirect(parsedUrl.toString(), finalUrl),
     };
   } finally {
     dom.window.close();

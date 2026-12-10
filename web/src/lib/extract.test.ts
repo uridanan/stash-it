@@ -160,6 +160,71 @@ function Page() {
     });
   });
 
+  it("sends the previous page as referer when a share link redirects", async () => {
+    const seen: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const headers = new Headers(init?.headers);
+        seen.push(`${headers.get("referer") ?? ""}|${headers.get("sec-fetch-site") ?? ""}`);
+        if (String(url).includes("share.google/abc")) {
+          return new Response("", {
+            status: 302,
+            headers: { location: "https://www.google.com/share.google?q=abc" },
+          });
+        }
+        return page(200, ARTICLE);
+      }),
+    );
+
+    const article = await extractArticle("https://share.google/abc");
+
+    expect(article.title).toBe("Court advises dropping charges");
+    expect(article.url).toBe("https://www.google.com/share.google?q=abc");
+    expect(seen).toEqual(["|none", "https://share.google/|cross-site"]);
+  });
+
+  it("stores the article address a redirect chain lands on", async () => {
+    installFetch([
+      new Response("", {
+        status: 302,
+        headers: { location: "https://www.google.com/share.google?q=live" },
+      }),
+      new Response("", {
+        status: 301,
+        headers: { location: "https://c14.co.il/article/1833481" },
+      }),
+      new Response("", {
+        status: 301,
+        headers: { location: "https://www.c14.co.il/article/1833481" },
+      }),
+      page(200, ARTICLE),
+    ]);
+
+    const article = await extractArticle("https://share.google/live");
+
+    expect(article.url).toBe("https://www.c14.co.il/article/1833481");
+    expect(article.title).toBe("Court advises dropping charges");
+  });
+
+  it("says when a share.google link has expired", async () => {
+    installFetch([
+      new Response("", {
+        status: 302,
+        headers: { location: "https://www.google.com/share.google?q=gone" },
+      }),
+      new Response("", {
+        status: 301,
+        headers: { location: "https://share.google/error" },
+      }),
+      page(200, "<html><title>share.google</title><body><p>Something went wrong</p></body></html>"),
+    ]);
+
+    await expect(extractArticle("https://share.google/gone")).rejects.toThrow(
+      /did not return a destination/,
+    );
+  });
+
   it("fails when both identities are rejected", async () => {
     const agents = installFetch([
       page(403, "<html><title>Access Denied</title></html>"),

@@ -19,3 +19,22 @@ export function sourceUrl(url: string | null | undefined): string | null {
   if (!url || isTextArticleUrl(url)) return null;
   return url;
 }
+
+/**
+ * The address to store after a fetch has followed redirects.
+ *
+ * A share.google link is not the article. The hop that lands on
+ * `share.google/error` is Google refusing to name the destination, so the
+ * requested link is kept rather than replacing it with that error page.
+ */
+export function urlAfterRedirect(requested: string, finalUrl: string): string {
+  let final: URL;
+  try {
+    final = new URL(finalUrl);
+  } catch {
+    return requested;
+  }
+  if (final.protocol !== "http:" && final.protocol !== "https:") return requested;
+  if (final.hostname === "share.google" && final.pathname === "/error") return requested;
+  return final.toString();
+}
