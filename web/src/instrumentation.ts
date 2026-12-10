@@ -11,4 +11,10 @@ export async function register() {
   } catch (err) {
     console.error("Could not resume background jobs:", err);
   }
+  try {
+    const { startExtractionWatch } = await import("@/lib/extraction-watch");
+    startExtractionWatch();
+  } catch (err) {
+    console.error("Could not start the extraction watch:", err);
+  }
 }

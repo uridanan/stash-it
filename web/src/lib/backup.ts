@@ -1,9 +1,11 @@
+import { articleHost } from "@/lib/extraction-clusters";
+import { extractionErrorCode, extractionFlags } from "@/lib/extraction-quality";
 import { prisma } from "@/lib/db";
 import { autoTagsFor } from "@/lib/auto-tags";
 import type { InstapaperRow } from "@/lib/instapaper";
 import { mapFolder, readingStatePatch } from "@/lib/instapaper";
 import { sanitizeArticleHtml } from "@/lib/sanitize";
-import { isTextArticleUrl } from "@/lib/source-url";
+import { isTextArticleUrl, urlAfterRedirect } from "@/lib/source-url";
 import { htmlToText } from "@/lib/summarize";
 import { applyAutoTags } from "@/lib/tags";
 import {
@@ -24,6 +26,15 @@ import {
  * 10k+ articles carries tens of megabytes of HTML, and neither the export nor
  * the import should need all of it resident to make progress.
  */
+
+function isUniqueConstraintError(err: unknown): boolean {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    (err as { code?: unknown }).code === "P2002"
+  );
+}
 
 /** Articles per database round trip. Large enough to be quick, small enough to stream. */
 const BATCH = 400;
@@ -660,7 +671,13 @@ export async function fillStub(
 ): Promise<{ ok: boolean; reason?: string }> {
   const article = await prisma.article.findFirst({
     where: { id: articleId, userId },
-    select: { id: true, url: true, content: true, extractionFailed: true },
+    select: {
+      id: true,
+      url: true,
+      content: true,
+      wordCount: true,
+      extractionFailed: true,
+    },
   });
   if (!article) return { ok: false, reason: "not found" };
   // The text was supplied when the article was saved. There is no page to fetch,
@@ -670,26 +687,71 @@ export async function fillStub(
 
   const { extractArticle } = await import("@/lib/extract");
   try {
-    const { signals, ...extracted } = await extractArticle(article.url);
-    await prisma.article.update({
-      where: { id: article.id },
-      data: { ...extracted, extractionFailed: false, ...signals },
-    });
+    const { signals, url: finalUrl, ...extracted } = await extractArticle(article.url);
+    const storedUrl = urlAfterRedirect(article.url, finalUrl);
+    const flags = extractionFlags(extracted);
+    // A wall or a fragment must not replace a longer article that is already
+    // stored. The existing copy stays, and this attempt is not counted as a
+    // cluster retry.
+    const keepExisting =
+      flags.extractionError !== null &&
+      !isStub(article) &&
+      !article.extractionFailed &&
+      article.wordCount > extracted.wordCount;
+    if (keepExisting) {
+      return { ok: false, reason: flags.extractionError ?? "extraction failed" };
+    }
+    try {
+      await prisma.article.update({
+        where: { id: article.id },
+        data: {
+          ...extracted,
+          ...signals,
+          ...flags,
+          url: storedUrl,
+          ...(flags.extractionError === null ? { extractionAttempts: 0 } : {}),
+        },
+      });
+    } catch (err) {
+      // The page was already saved under its real address. Keep this row's
+      // link rather than failing the fetch, and still store the text.
+      if (!isUniqueConstraintError(err) || storedUrl === article.url) throw err;
+      await prisma.article.update({
+        where: { id: article.id },
+        data: {
+          ...extracted,
+          ...signals,
+          ...flags,
+          ...(flags.extractionError === null ? { extractionAttempts: 0 } : {}),
+        },
+      });
+    }
     await applyAutoTags(
       userId,
       article.id,
       autoTagsFor({
-        url: article.url,
+        url: storedUrl,
         wordCount: extracted.wordCount,
         content: extracted.content,
         leadImageUrl: extracted.leadImageUrl,
         lang: extracted.lang,
-        extractionFailed: false,
+        extractionFailed: flags.extractionFailed,
         ...signals,
       }),
     );
+    if (flags.extractionError) {
+      console.info(
+        JSON.stringify({
+          event: "extraction-failure",
+          host: articleHost(article.url),
+          code: flags.extractionError,
+        }),
+      );
+      return { ok: false, reason: flags.extractionError };
+    }
     return { ok: true };
   } catch (err) {
+    const code = extractionErrorCode(err);
     // A forced refetch that fails must leave the existing copy intact — the
     // point of "fetch first, fall back to the import" is that the fallback
     // survives. Only a stub, which has nothing to lose, is marked failed so
@@ -697,9 +759,16 @@ export async function fillStub(
     if (isStub(article)) {
       await prisma.article.update({
         where: { id: article.id },
-        data: { extractionFailed: true },
+        data: { extractionFailed: true, extractionError: code },
       });
     }
+    console.info(
+      JSON.stringify({
+        event: "extraction-failure",
+        host: articleHost(article.url),
+        code,
+      }),
+    );
     return {
       ok: false,
       reason: err instanceof Error ? err.message : "extraction failed",

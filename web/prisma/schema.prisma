@@ -119,6 +119,18 @@ model SystemSettings {
   smtpUser     String?
   smtpPassword String?
   smtpFrom     String?
+
+  /**
+   * When the daily extraction retry last claimed its run. A second process
+   * sees a recent timestamp and leaves the run alone.
+   */
+  extractionRetryAt DateTime?
+  /**
+   * Which extractor the retry budget was counted against. A new value resets
+   * attempts on articles that still have an error, so a deploy retries a wall
+   * the previous extractor could not pass.
+   */
+  extractionRevision String?
 }
 
 model Article {
@@ -159,6 +171,16 @@ model Article {
    */
   isProduct        Boolean @default(false)
   hasEmbeddedMedia Boolean @default(false)
+
+  /**
+   * Why the last fetch failed or the body looked like a wall. Null once the
+   * stored text is trusted. Codes are ExtractionError codes plus
+   * "blocked-page" and "thin-content".
+   */
+  extractionError       String?
+  /** Cluster retries already spent on this article. Manual refetch does not count. */
+  extractionAttempts    Int       @default(0)
+  extractionAttemptedAt DateTime?
 
   tags ArticleTag[]
 

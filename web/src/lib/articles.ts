@@ -6,8 +6,10 @@ import {
   type SortOrder,
 } from "@/lib/sort";
 import { autoTagsFor } from "@/lib/auto-tags";
+import { articleHost } from "@/lib/extraction-clusters";
+import { extractionErrorCode, extractionFlags } from "@/lib/extraction-quality";
 import { ExtractionError, extractArticle } from "@/lib/extract";
-import { sourceUrl } from "@/lib/source-url";
+import { sourceUrl, urlAfterRedirect } from "@/lib/source-url";
 import { prepareTextArticle } from "@/lib/text-article";
 import { applyAutoTags, attachNamedCollections } from "@/lib/tags";
 import { runAiTasksOnSave } from "@/lib/ai-tasks";
@@ -442,18 +444,32 @@ export async function saveArticleFromUrl(
     publishedAt: Date | null;
     lang: string | null;
     extractionFailed: boolean;
+    extractionError: string | null;
     isProduct: boolean;
     hasEmbeddedMedia: boolean;
   };
   /** Signals only visible during extraction; absent when extraction failed. */
   let signals = { isProduct: false, hasEmbeddedMedia: false };
+  let storedUrl = normalizedUrl;
 
   try {
-    const { signals: extractedSignals, ...extracted } =
+    const { signals: extractedSignals, url: finalUrl, ...extracted } =
       await extractArticle(normalizedUrl);
-    data = { ...extracted, extractionFailed: false, ...extractedSignals };
+    storedUrl = urlAfterRedirect(normalizedUrl, finalUrl);
+    const flags = extractionFlags(extracted);
+    data = { ...extracted, ...flags, ...extractedSignals };
     signals = extractedSignals;
-  } catch {
+    if (flags.extractionError) {
+      console.info(
+        JSON.stringify({
+          event: "extraction-failure",
+          host: articleHost(normalizedUrl),
+          code: flags.extractionError,
+        }),
+      );
+    }
+  } catch (err) {
+    const code = extractionErrorCode(err);
     data = {
       title: parsed.hostname,
       siteName: null,
@@ -466,14 +482,22 @@ export async function saveArticleFromUrl(
       publishedAt: null,
       lang: null,
       extractionFailed: true,
+      extractionError: code,
       isProduct: false,
       hasEmbeddedMedia: false,
     };
+    console.info(
+      JSON.stringify({
+        event: "extraction-failure",
+        host: articleHost(normalizedUrl),
+        code,
+      }),
+    );
   }
 
   try {
     const row = await prisma.article.create({
-      data: { userId, url: normalizedUrl, ...data },
+      data: { userId, ...data, url: storedUrl },
     });
 
     // Deterministic tags are cheap and awaited, so the article is already
@@ -482,7 +506,7 @@ export async function saveArticleFromUrl(
       userId,
       row.id,
       autoTagsFor({
-        url: normalizedUrl,
+        url: storedUrl,
         wordCount: data.wordCount,
         content: data.content,
         leadImageUrl: data.leadImageUrl,
@@ -494,9 +518,10 @@ export async function saveArticleFromUrl(
 
     return done(row, true, false, true);
   } catch (err) {
-    // Lost a race with a concurrent save of the same URL: fall back to re-save.
+    // Lost a race with a concurrent save of the same page: fall back to re-save.
+    // The conflict is on the address after redirects, not the link that was pasted.
     if (isUniqueConstraintError(err)) {
-      const raced = await resaveExisting(userId, normalizedUrl);
+      const raced = await resaveExisting(userId, storedUrl);
       if (raced) return done(raced, false, false, false);
     }
     throw err;

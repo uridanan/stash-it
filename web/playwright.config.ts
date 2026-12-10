@@ -40,6 +40,8 @@ export default defineConfig({
       // it, so the whole path is covered without a mail server.
       SMTP_TRANSPORT: "json",
       SMTP_FROM: "stash-e2e@example.com",
+      // The daily extraction retry fetches real sites. The e2e server must not.
+      EXTRACT_RETRY: "false",
     },
   },
 });

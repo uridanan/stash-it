@@ -346,6 +346,45 @@ Each of these cost real debugging time. They are all now covered by tests.
   the HTML, inside `<main style="visibility:hidden">`. Readability deletes
   hidden nodes, so a successful fetch still saved only the header date.
   `revealCloakedContent` clears that cloak on `main`/`article` before parsing.
+- **Node 22 drops Yahoo's response before it has a status.** The article
+  headers are about 40KB and Node's default limit is 16KB, so `fetch` throws
+  `UND_ERR_HEADERS_OVERFLOW`. The reader shows "Could not fetch". It happens
+  on the Cloud Run image (Node 22) and not on a newer local Node. The server
+  is started with `--max-http-header-size=131072` in `docker-entrypoint.sh`.
+  Removing that flag brings the failure back.
+- **share.google is two hops, and the second one expects a navigation.**
+  `share.google/<code>` redirects to `www.google.com/share.google?q=<code>`,
+  which redirects to the article. A request that arrives there with no
+  referer is refused with 403 from Cloud Run. The fetcher sends Chrome's
+  navigation headers and the previous hop as the referer. When Google will
+  not publish the destination it redirects to `share.google/error`. That 301
+  is cacheable for 30 days, so a browser that opened the link earlier still
+  goes to the article after a new request only gets the error page. A save
+  stores the address the fetch lands on, so a share link that does resolve
+  is kept as that article.
+- **Yahoo Finance hides the rest of a long article behind "Story Continues".**
+  The continuation is in the HTML, in a `read-more` element with
+  `display: none`. Readability deletes hidden nodes, so a 13-minute piece was
+  saved as the introduction. `revealCollapsedArticle` opens a hidden node
+  only when its class or test id says it is that continuation. A hidden menu
+  is left hidden.
+- **Some pages ship their copy as JSX instead of HTML.** remac.tech is an
+  empty `<div id="root">` plus same-origin `.jsx` files the browser compiles
+  with Babel. Those scripts are not executed — a saved URL must not get to
+  run code here. When Readability finds no body, same-origin Babel/JSX source
+  is fetched and sentences are read out of it. A minified `.js` bundle is
+  not source, and is not fetched. Fewer than 40 recovered words is still
+  `no-content`.
+- **Failed extracts are retried by host, and only after a reason is stored.**
+  `extractionError` is the extractor's code, `blocked-page`, or `thin-content`.
+  Rows saved before that column existed have no reason and are not retried:
+  a bulk pass over the old dead links is what the fetch job refuses to do.
+  The daily watch (`extraction-watch.ts`, started from `instrumentation.ts`)
+  refetches a host once three open failures share it, at most eight articles
+  and three attempts each. A thin body is accepted on the last attempt. A
+  wall that survives is `GET /api/extraction-report`. A new
+  `EXTRACTOR_REVISION` resets the attempt count so the next run tries that
+  wall again. `EXTRACT_RETRY=false` is set for the e2e server.
 - **Emoji-presentation codepoints look wrong in this UI.** `↩` (U+21A9),
   `⏮`/`⏭`/`⏸` (U+23EE/23ED/23F8) render as coloured emoji in most browsers and
   came out cobalt blue in a violet player. Transport icons are inline SVG; the

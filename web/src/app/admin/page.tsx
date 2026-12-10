@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { redirect } from "next/navigation";
 
 import { auth } from "@/auth";
+import { AdminExtraction } from "@/components/admin-extraction";
 import { AdminAi, AdminImport, AdminKindle, AdminTags } from "@/components/admin-panels";
 import { parseAdminTab } from "@/components/admin-sections";
 import { AdminTabs } from "@/components/admin-tabs";
@@ -77,6 +78,15 @@ export default async function AdminPage({
           blurb="How an import treats collections, article text, and AI summaries. People can override the collections choice for their own imports."
         >
           <AdminImport />
+        </Panel>
+      )}
+
+      {active === "extraction" && (
+        <Panel
+          title="Extraction"
+          blurb="Sites whose articles still cannot be read after the daily retry. A row here is waiting on a change to the extractor."
+        >
+          <AdminExtraction />
         </Panel>
       )}
 
