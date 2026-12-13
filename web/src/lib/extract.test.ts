@@ -225,6 +225,30 @@ function Page() {
     );
   });
 
+  it("reads a C14 article from WordPress when Cloudflare rejects the page", async () => {
+    const agents = installFetch([
+      page(403, "<html><title>Access Denied</title></html>"),
+      page(403, "<html><title>Access Denied</title></html>"),
+      new Response(
+        JSON.stringify({
+          link: "https://www.c14.co.il/article/1829744/",
+          title: { rendered: "Tesla sets a record" },
+          content: {
+            rendered: `<p>${"Tesla delivered more than fifty thousand cars in Australia and the Model Y led the ute market by a wide margin this year. ".repeat(4)}</p>`,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      ),
+    ]);
+
+    const article = await extractArticle("https://www.c14.co.il/article/1829744");
+
+    expect(article.title).toBe("Tesla sets a record");
+    expect(article.content).toContain("fifty thousand");
+    expect(article.url).toBe("https://www.c14.co.il/article/1829744/");
+    expect(agents).toEqual([BROWSER_AGENT, "Twitterbot/1.0", BROWSER_AGENT]);
+  });
+
   it("fails when both identities are rejected", async () => {
     const agents = installFetch([
       page(403, "<html><title>Access Denied</title></html>"),

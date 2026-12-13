@@ -374,7 +374,78 @@ async function fetchHtml(url: URL): Promise<FetchedDocument> {
   const asPreview = await fetchDocument(url, PREVIEW_USER_AGENT);
   if (asPreview) return acceptFetched(asPreview);
 
+  // Cloudflare in front of c14.co.il answers Cloud Run with 403 and the same
+  // wall to a preview crawler. The article is still on the WordPress route,
+  // whose id is the number in /article/123.
+  const viaWordPress = await fetchC14Post(url);
+  if (viaWordPress) return viaWordPress;
+
   throw new ExtractionError("http-error", `HTTP 403 for ${url}`);
+}
+
+/** Article number in https://www.c14.co.il/article/1829744, or null. */
+function c14ArticleId(url: URL): string | null {
+  const host = url.hostname.replace(/^www\./i, "");
+  if (host !== "c14.co.il") return null;
+  const match = url.pathname.match(/^\/article\/(\d+)\/?$/);
+  return match?.[1] ?? null;
+}
+
+function escapeHtmlText(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+/**
+ * The public WordPress post for a C14 article, when the HTML page is a bot wall.
+ * Returns null unless the post's own link is that article.
+ */
+async function fetchC14Post(page: URL): Promise<FetchedDocument | null> {
+  const id = c14ArticleId(page);
+  if (!id) return null;
+  const endpoint = new URL(`https://www.c14.co.il/wp-json/wp/v2/posts/${id}`);
+  let res: Response;
+  try {
+    res = await fetch(endpoint.toString(), {
+      headers: { accept: "application/json", "user-agent": BROWSER_USER_AGENT },
+      redirect: "manual",
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch {
+    return null;
+  }
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  let data: unknown;
+  try {
+    data = await res.json();
+  } catch {
+    return null;
+  }
+  if (typeof data !== "object" || data === null) return null;
+  const record = data as {
+    link?: unknown;
+    title?: { rendered?: unknown };
+    content?: { rendered?: unknown };
+  };
+  const body = typeof record.content?.rendered === "string" ? record.content.rendered : "";
+  if (!body.trim()) return null;
+  const link = typeof record.link === "string" ? record.link : "";
+  let linked: URL;
+  try {
+    linked = new URL(link);
+  } catch {
+    return null;
+  }
+  if (c14ArticleId(linked) !== id) return null;
+  const title = typeof record.title?.rendered === "string" ? record.title.rendered : "";
+  const html = `<!doctype html><html lang="he" dir="rtl"><head><title>${escapeHtmlText(title)}</title></head><body><article>${body}</article></body></html>`;
+  return { html, finalUrl: linked.toString() };
 }
 
 function acceptFetched(fetched: FetchedDocument): FetchedDocument {
